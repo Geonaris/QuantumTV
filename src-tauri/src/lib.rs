@@ -206,6 +206,7 @@ pub fn run() {
             commands::video::get_cache_stats,
             commands::video::proxy_image,
             commands::video::fetch_binary,
+            commands::video::cancel_video_prefetch,
             commands::video::fetch_m3u8,
             commands::video::get_douban_data,
             commands::video::get_source_categories,
