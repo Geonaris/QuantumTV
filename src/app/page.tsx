@@ -13,6 +13,7 @@ import {
   FavoriteCard,
   HomeBootstrapResponse,
   HomePageData,
+  ShortDramaItem,
 } from '@/lib/types';
 
 interface RecommendationItem {
@@ -52,6 +53,7 @@ function HomeClient() {
   const [recommendations, setRecommendations] = useState<RecommendationItem[]>(
     [],
   );
+  const [shortDramas, setShortDramas] = useState<ShortDramaItem[]>([]);
   const [loading, setLoading] = useState(true);
   const { announcement } = useSite();
 
@@ -92,6 +94,9 @@ function HomeClient() {
         setHotVarietyShows(homeData.hotVarietyShows);
         setTodayBangumi(homeData.todayBangumi);
         setShowAnnouncement(data.shouldShowAnnouncement);
+        void invoke<ShortDramaItem[]>('get_short_drama_recommendations', { limit: 10 })
+          .then(setShortDramas)
+          .catch((error) => console.error('加载短剧推荐失败:', error));
 
         // 自动同步内容到内容池（后台异步执行）
         setTimeout(() => {
@@ -343,6 +348,36 @@ function HomeClient() {
                       ))}
                 </ScrollableRow>
               </section>
+
+              {/* 热门短剧 */}
+              {shortDramas.length > 0 && (
+                <section className={appLayoutClasses.sectionGap}>
+                  <div className='mb-5 flex items-center justify-between'>
+                    <h2 className='text-lg font-bold text-gray-800 max-[375px]:text-base min-[834px]:text-[1.35rem] min-[1440px]:text-[1.5rem] dark:text-gray-100'>
+                      热门短剧
+                    </h2>
+                    <Link
+                      href='/short-drama'
+                      className='tap-target flex items-center px-2 text-sm text-purple-600 transition-colors group hover:text-purple-700 dark:text-purple-400 dark:hover:text-purple-300'
+                    >
+                      查看更多
+                      <ChevronRight className='w-4 h-4 ml-0.5 group-hover:translate-x-0.5 transition-transform' />
+                    </Link>
+                  </div>
+                  <ScrollableRow>
+                    {shortDramas.slice(0, 10).map((item) => (
+                      <div key={item.id} className={getRailItemClass('default')}>
+                        <VideoCard
+                          title={item.title}
+                          poster={item.cover}
+                          from='recommendation'
+                          query={item.title}
+                        />
+                      </div>
+                    ))}
+                  </ScrollableRow>
+                </section>
+              )}
 
               {/* 每日新番放送 */}
               <section className={appLayoutClasses.sectionGap}>

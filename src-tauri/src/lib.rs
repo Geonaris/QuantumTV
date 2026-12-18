@@ -22,7 +22,13 @@ fn greet(name: &str) -> String {
 /// 一旦被导航过去，应用界面会被"无法访问此页面"顶掉且无法返回
 /// （例如 WebView2 画中画小窗的原生齿轮按钮会跳 edge://settings/...）。
 const BLOCKED_SCHEMES: &[&str] = &[
-    "edge", "chrome", "about", "devtools", "view-source", "res", "browser",
+    "edge",
+    "chrome",
+    "about",
+    "devtools",
+    "view-source",
+    "res",
+    "browser",
 ];
 
 fn is_blocked_navigation(url: &tauri::Url) -> bool {
@@ -264,6 +270,7 @@ pub fn run() {
             commands::douban_client::get_douban_defaults,
             commands::home::get_home_data,
             commands::home::get_home_bootstrap,
+            commands::home::get_short_drama_recommendations,
             commands::home::get_favorite_cards,
             commands::home::get_continue_watching,
             // 源智能选择

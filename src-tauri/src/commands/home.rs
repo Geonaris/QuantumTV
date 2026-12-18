@@ -7,6 +7,7 @@ use crate::db::db_client::Db;
 use crate::db::page_cache::PageCacheManager;
 use crate::storage::StorageManager;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tauri::State;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -25,6 +26,23 @@ pub struct HomeBootstrapResponse {
     pub home_data: HomePageData,
     pub has_seen_announcement: String,
     pub should_show_announcement: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShortDramaItem {
+    pub id: String,
+    pub title: String,
+    pub cover: String,
+    pub heat: String,
+    pub score: String,
+}
+
+const SHORT_DRAMA_RANK_URL: &str = "https://hongguoduanju.com/rank/hot-drama";
+const SHORT_DRAMA_MAX_ITEMS: usize = 20;
+
+fn short_drama_cache_key(timestamp: u64) -> String {
+    format!("short-drama:hongguo-hot:v2:{}", timestamp / 86_400)
 }
 
 #[derive(Debug, Serialize)]
@@ -246,6 +264,122 @@ async fn fetch_home_data_for_weekday(weekday: &str) -> Result<HomePageData, Stri
     })
 }
 
+fn parse_short_drama_rank_list(html: &str) -> Result<Vec<ShortDramaItem>, String> {
+    let document = scraper::Html::parse_document(html);
+    let selector = scraper::Selector::parse("script[data-script-src='modern-inline']")
+        .map_err(|error| error.to_string())?;
+
+    for script in document.select(&selector) {
+        let Some((_, json)) = script
+            .text()
+            .next()
+            .unwrap_or_default()
+            .split_once("_ROUTER_DATA =")
+        else {
+            continue;
+        };
+        let mut deserializer = serde_json::Deserializer::from_str(json.trim());
+        let data = Value::deserialize(&mut deserializer).map_err(|error| error.to_string())?;
+        let rank_list = data
+            .get("loaderData")
+            .and_then(|loader| loader.get("rank_hot-drama/page"))
+            .and_then(|page| page.get("content"))
+            .and_then(|content| content.get("rankList"))
+            .and_then(Value::as_array)
+            .ok_or_else(|| "Hongguo ranking data missing".to_string())?;
+
+        return Ok(rank_list
+            .iter()
+            .filter_map(|item| {
+                let id = item.get("id")?.as_str()?.to_string();
+                let title = item.get("title")?.as_str()?.to_string();
+                let cover = item.get("cover")?.as_str()?.to_string();
+                if id.is_empty()
+                    || !id.chars().all(|character| character.is_ascii_digit())
+                    || title.trim().is_empty()
+                    || !cover.starts_with("https://")
+                {
+                    return None;
+                }
+                Some(ShortDramaItem {
+                    id,
+                    title,
+                    cover,
+                    heat: item
+                        .get("heatText")
+                        .or_else(|| item.get("primaryMetricText"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    score: item
+                        .get("scoreText")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                })
+            })
+            .take(SHORT_DRAMA_MAX_ITEMS)
+            .collect());
+    }
+
+    Err("Hongguo ranking payload missing".to_string())
+}
+
+async fn get_short_drama_data_cached(
+    cache: &PageCacheManager,
+) -> Result<Vec<ShortDramaItem>, String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let cache_key = short_drama_cache_key(now);
+    if let Ok(Some(cached)) = cache.get(&cache_key) {
+        if let Ok(items) = serde_json::from_str::<Vec<ShortDramaItem>>(&cached) {
+            if !items.is_empty() {
+                return Ok(items.into_iter().take(SHORT_DRAMA_MAX_ITEMS).collect());
+            }
+        }
+        let _ = cache.delete(&cache_key);
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let html = client
+        .get(SHORT_DRAMA_RANK_URL)
+        .header(reqwest::header::USER_AGENT, "Mozilla/5.0")
+        .header(reqwest::header::REFERER, SHORT_DRAMA_RANK_URL)
+        .send()
+        .await
+        .map_err(|error| error.to_string())?
+        .error_for_status()
+        .map_err(|error| error.to_string())?
+        .text()
+        .await
+        .map_err(|error| error.to_string())?;
+    let items = parse_short_drama_rank_list(&html)?;
+    if items.is_empty() {
+        return Err("Hongguo ranking returned no valid items".to_string());
+    }
+    if let Ok(serialized) = serde_json::to_string(&items) {
+        let _ = cache.set(&cache_key, &serialized);
+    }
+    Ok(items)
+}
+
+#[tauri::command]
+pub async fn get_short_drama_recommendations(
+    cache: State<'_, PageCacheManager>,
+    limit: usize,
+) -> Result<Vec<ShortDramaItem>, String> {
+    Ok(get_short_drama_data_cached(&cache)
+        .await?
+        .into_iter()
+        .take(limit.min(SHORT_DRAMA_MAX_ITEMS))
+        .collect())
+}
+
 async fn get_home_data_cached(
     weekday: Option<String>,
     cache: &PageCacheManager,
@@ -390,6 +524,47 @@ mod tests {
         let cache = PageCacheManager::from_shared(shared_conn);
         cache.init_table().expect("init cache table");
         cache
+    }
+
+    #[test]
+    fn short_drama_cache_key_changes_each_utc_day() {
+        assert_ne!(short_drama_cache_key(86_399), short_drama_cache_key(86_400));
+    }
+
+    #[test]
+    fn parse_short_drama_rank_list_returns_at_most_twenty_items() {
+        let rank_list: Vec<_> = (1..=25)
+            .map(|rank| {
+                serde_json::json!({
+                    "id": rank.to_string(),
+                    "title": format!("Drama {rank}"),
+                    "cover": format!("https://img.example/{rank}.webp"),
+                    "heatText": "100万热度",
+                    "scoreText": "9.4分"
+                })
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "loaderData": {
+                "rank_hot-drama/page": {
+                    "content": { "isSuccess": true, "rankList": rank_list }
+                }
+            }
+        });
+        let html =
+            format!("<script data-script-src=\"modern-inline\">_ROUTER_DATA = {payload}</script>");
+
+        let items = parse_short_drama_rank_list(&html).expect("parse rank list");
+
+        assert_eq!(items.len(), 20);
+        assert_eq!(items[0].id, "1");
+        assert_eq!(items[0].title, "Drama 1");
+        assert_eq!(items[0].heat, "100万热度");
+    }
+
+    #[test]
+    fn parse_short_drama_rank_list_rejects_missing_payload() {
+        assert!(parse_short_drama_rank_list("<html></html>").is_err());
     }
 
     #[test]

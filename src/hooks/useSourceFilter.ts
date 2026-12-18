@@ -2,8 +2,9 @@
 'use client';
 
 import { invoke } from '@tauri-apps/api/core';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
+import { isCurrentSourceRequest } from '@/lib/source-request';
 import { ApiSite, RuntimeConfigResponse } from '@/lib/types';
 
 export interface SourceCategory {
@@ -32,6 +33,7 @@ export function useSourceFilter(): UseSourceFilterReturn {
   const [isLoadingSources, setIsLoadingSources] = useState(false);
   const [isLoadingCategories, setIsLoadingCategories] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const categoryRequestIdRef = useRef(0);
 
   const fetchSources = useCallback(async () => {
     setIsLoadingSources(true);
@@ -84,8 +86,10 @@ export function useSourceFilter(): UseSourceFilterReturn {
 
   const fetchSourceCategories = useCallback(
     async (sourceKey: string) => {
+      const requestId = ++categoryRequestIdRef.current;
+      setSourceCategories([]);
       if (sourceKey === 'auto') {
-        setSourceCategories([]);
+        setIsLoadingCategories(false);
         return;
       }
 
@@ -102,13 +106,18 @@ export function useSourceFilter(): UseSourceFilterReturn {
           'get_source_categories',
           { sourceKey },
         );
-        setSourceCategories(categories);
+        if (isCurrentSourceRequest(requestId, categoryRequestIdRef.current)) {
+          setSourceCategories(categories);
+        }
       } catch (err) {
-        console.error('获取源分类失败', err);
-        setError(err instanceof Error ? err.message : '获取分类失败');
-        setSourceCategories([]);
+        if (isCurrentSourceRequest(requestId, categoryRequestIdRef.current)) {
+          console.error('获取源分类失败', err);
+          setError(err instanceof Error ? err.message : '获取分类失败');
+        }
       } finally {
-        setIsLoadingCategories(false);
+        if (isCurrentSourceRequest(requestId, categoryRequestIdRef.current)) {
+          setIsLoadingCategories(false);
+        }
       }
     },
     [sources],
@@ -117,11 +126,7 @@ export function useSourceFilter(): UseSourceFilterReturn {
   const setCurrentSource = useCallback(
     (sourceKey: string) => {
       setCurrentSourceState(sourceKey);
-      if (sourceKey !== 'auto') {
-        fetchSourceCategories(sourceKey);
-      } else {
-        setSourceCategories([]);
-      }
+      fetchSourceCategories(sourceKey);
     },
     [fetchSourceCategories],
   );

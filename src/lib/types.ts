@@ -344,6 +344,14 @@ export interface HomeBootstrapResponse {
   shouldShowAnnouncement: boolean;
 }
 
+export interface ShortDramaItem {
+  id: string;
+  title: string;
+  cover: string;
+  heat: string;
+  score: string;
+}
+
 export interface FavoriteCard {
   id: string;
   source: string;

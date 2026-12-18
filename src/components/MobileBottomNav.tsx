@@ -68,6 +68,13 @@ const BASE_NAV_ITEMS: NavItem[] = [
     activeGradient: 'from-amber-400 to-orange-500',
     glowColor: 'shadow-amber-500/40',
   },
+  {
+    icon: Tv,
+    label: '短剧',
+    href: '/short-drama',
+    activeGradient: 'from-rose-500 to-red-500',
+    glowColor: 'shadow-rose-500/40',
+  },
 ];
 
 interface MobileBottomNavProps {
