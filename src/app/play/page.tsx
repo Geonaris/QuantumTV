@@ -341,6 +341,9 @@ function PlayPageClient() {
 
   // 清理播放器资源的统一函数
   const cleanupPlayer = () => {
+    void invoke('cancel_video_prefetch').catch((error) => {
+      console.warn('取消旧视频预取失败:', error);
+    });
     try {
       if (hlsRef.current) {
         hlsRef.current.destroy();
@@ -1937,8 +1940,12 @@ function PlayPageClient() {
       return;
     }
 
-    const loadSource = (video: HTMLVideoElement, url: string) => {
+    const loadSource = async (video: HTMLVideoElement, url: string) => {
       if (!url) return;
+      await invoke('cancel_video_prefetch').catch((error) => {
+        console.warn('取消旧视频预取失败:', error);
+      });
+      if (cancelled) return;
 
       if (hlsRef.current) {
         hlsRef.current.destroy();
@@ -2273,11 +2280,12 @@ function PlayPageClient() {
         video.setAttribute('poster', posterUrl);
         player.poster = posterUrl;
         setIsVideoLoading(true);
-        loadSource(video, videoUrl);
+        await loadSource(video, videoUrl);
         setTimeout(() => {
           enhancePlyrUi();
         }, 0);
       } catch (err) {
+        if (cancelled) return;
         console.error('创建播放器失败:', err);
         setError('播放器初始化失败');
       }

@@ -41,8 +41,8 @@ pub struct ShortDramaItem {
 const SHORT_DRAMA_RANK_URL: &str = "https://hongguoduanju.com/rank/hot-drama";
 const SHORT_DRAMA_MAX_ITEMS: usize = 20;
 
-fn short_drama_cache_key(timestamp: u64) -> String {
-    format!("short-drama:hongguo-hot:v2:{}", timestamp / 86_400)
+fn short_drama_cache_key() -> String {
+    "short-drama:hongguo-hot:v3".to_string()
 }
 
 #[derive(Debug, Serialize)]
@@ -328,11 +328,7 @@ fn parse_short_drama_rank_list(html: &str) -> Result<Vec<ShortDramaItem>, String
 async fn get_short_drama_data_cached(
     cache: &PageCacheManager,
 ) -> Result<Vec<ShortDramaItem>, String> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let cache_key = short_drama_cache_key(now);
+    let cache_key = short_drama_cache_key();
     if let Ok(Some(cached)) = cache.get(&cache_key) {
         if let Ok(items) = serde_json::from_str::<Vec<ShortDramaItem>>(&cached) {
             if !items.is_empty() {
@@ -341,7 +337,43 @@ async fn get_short_drama_data_cached(
         }
         let _ = cache.delete(&cache_key);
     }
+    if let Ok(Some(stale)) = cache.get_stale(&cache_key) {
+        if let Ok(items) = serde_json::from_str::<Vec<ShortDramaItem>>(&stale) {
+            if !items.is_empty() {
+                if let Some(guard) = cache.try_start_refresh(&cache_key) {
+                    let cache = cache.clone();
+                    let key = cache_key.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let guard = guard;
+                        match fetch_short_drama_rank().await {
+                            Ok(items) => match serde_json::to_string(&items) {
+                                Ok(serialized) => {
+                                    if let Err(error) =
+                                        cache.set_if_refresh_current(&guard, &key, &serialized)
+                                    {
+                                        log::warn!("保存后台短剧榜缓存失败: {error}");
+                                    }
+                                }
+                                Err(error) => log::warn!("序列化后台短剧榜失败: {error}"),
+                            },
+                            Err(error) => log::warn!("后台刷新短剧榜失败: {error}"),
+                        }
+                    });
+                }
+                return Ok(items.into_iter().take(SHORT_DRAMA_MAX_ITEMS).collect());
+            }
+        }
+    }
 
+    let epoch = cache.refresh_epoch();
+    let items = fetch_short_drama_rank().await?;
+    if let Ok(serialized) = serde_json::to_string(&items) {
+        let _ = cache.set_if_epoch(epoch, &cache_key, &serialized);
+    }
+    Ok(items)
+}
+
+async fn fetch_short_drama_rank() -> Result<Vec<ShortDramaItem>, String> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()
@@ -361,9 +393,6 @@ async fn get_short_drama_data_cached(
     let items = parse_short_drama_rank_list(&html)?;
     if items.is_empty() {
         return Err("Hongguo ranking returned no valid items".to_string());
-    }
-    if let Ok(serialized) = serde_json::to_string(&items) {
-        let _ = cache.set(&cache_key, &serialized);
     }
     Ok(items)
 }
@@ -406,9 +435,37 @@ async fn get_home_data_cached(
         }
     }
 
+    if let Ok(Some(stale)) = cache.get_stale(&cache_key) {
+        if let Ok(parsed) = serde_json::from_str::<HomePageData>(&stale) {
+            if let Some(guard) = cache.try_start_refresh(&cache_key) {
+                let cache = cache.clone();
+                let key = cache_key.clone();
+                let weekday = resolved_weekday.clone();
+                tauri::async_runtime::spawn(async move {
+                    let guard = guard;
+                    match fetch_home_data_for_weekday(&weekday).await {
+                        Ok(data) => match serde_json::to_string(&data) {
+                            Ok(serialized) => {
+                                if let Err(error) =
+                                    cache.set_if_refresh_current(&guard, &key, &serialized)
+                                {
+                                    log::warn!("保存后台首页缓存失败: {error}");
+                                }
+                            }
+                            Err(error) => log::warn!("序列化后台首页数据失败: {error}"),
+                        },
+                        Err(error) => log::warn!("后台刷新首页缓存失败: {error}"),
+                    }
+                });
+            }
+            return Ok(parsed);
+        }
+    }
+
+    let epoch = cache.refresh_epoch();
     let data = fetch_home_data_for_weekday(&resolved_weekday).await?;
     if let Ok(serialized) = serde_json::to_string(&data) {
-        let _ = cache.set(&cache_key, &serialized);
+        let _ = cache.set_if_epoch(epoch, &cache_key, &serialized);
     }
 
     Ok(data)
@@ -527,8 +584,8 @@ mod tests {
     }
 
     #[test]
-    fn short_drama_cache_key_changes_each_utc_day() {
-        assert_ne!(short_drama_cache_key(86_399), short_drama_cache_key(86_400));
+    fn short_drama_cache_key_is_stable() {
+        assert_eq!(short_drama_cache_key(), "short-drama:hongguo-hot:v3");
     }
 
     #[test]

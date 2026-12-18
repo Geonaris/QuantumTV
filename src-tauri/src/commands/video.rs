@@ -1,6 +1,7 @@
 use crate::commands::config::get_config_with_db_sources;
 use crate::commands::recommendation::{invalidate_recommendation_cache, RecommendationEngine};
 use crate::commands::source_intelligence::SourceIntelligenceManager;
+use crate::db::page_cache::PageCacheManager;
 use crate::storage::StorageManager;
 use image::{GenericImageView, ImageOutputFormat};
 use moka::future::Cache;
@@ -20,9 +21,10 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::net::IpAddr;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use tauri::{Emitter, Manager, State};
 use tokio::sync::Semaphore;
+use tokio::sync::{watch, Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::time::{timeout, Duration};
 use url::Url;
 use uuid::Uuid;
@@ -34,26 +36,54 @@ pub struct CacheStats {
     pub weighted_size: u64,
 }
 
+#[derive(Clone)]
 pub struct VideoCacheManager {
     pub cache: Cache<String, Vec<u8>>,
-    pub semaphore: Arc<Semaphore>, // 并发控制
+    pub semaphore: Arc<Semaphore>,
+    prefetch_semaphore: Arc<Semaphore>,
+    request_locks: Arc<AsyncMutex<HashMap<String, Weak<AsyncMutex<()>>>>>,
+    prefetch_generation: watch::Sender<u64>,
 }
 
 impl VideoCacheManager {
     pub fn new() -> Self {
-        // 优化缓存配置：
-        // - 最大 800 条目（从500增加到800，支持更多预加载）
-        // - TTL 20分钟（从15分钟增加到20分钟，减少重复下载）
-        // 假设每个 ts 片段约 1-2MB，800个约 800MB-1.6GB
+        Self::with_capacity(256 * 1024 * 1024)
+    }
+
+    fn with_capacity(max_bytes: u64) -> Self {
         let cache = Cache::builder()
-            .max_capacity(800)
+            .max_capacity(max_bytes)
+            .weigher(|_url: &String, data: &Vec<u8>| data.len().min(u32::MAX as usize) as u32)
             .time_to_live(std::time::Duration::from_secs(1200))
             .build();
+        let (prefetch_generation, _) = watch::channel(0);
 
-        // 并发限制：最多同时下载30个片段
-        let semaphore = Arc::new(Semaphore::new(30));
+        Self {
+            cache,
+            semaphore: Arc::new(Semaphore::new(30)),
+            prefetch_semaphore: Arc::new(Semaphore::new(6)),
+            request_locks: Arc::new(AsyncMutex::new(HashMap::new())),
+            prefetch_generation,
+        }
+    }
 
-        Self { cache, semaphore }
+    async fn lock_request(&self, url: &str) -> OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self.request_locks.lock().await;
+            locks.retain(|_, lock| lock.strong_count() > 0);
+            locks.get(url).and_then(Weak::upgrade).unwrap_or_else(|| {
+                let lock = Arc::new(AsyncMutex::new(()));
+                locks.insert(url.to_string(), Arc::downgrade(&lock));
+                lock
+            })
+        };
+        lock.lock_owned().await
+    }
+
+    fn cancel_prefetch(&self) {
+        self.prefetch_generation.send_modify(|generation| {
+            *generation = generation.wrapping_add(1);
+        });
     }
 
     pub async fn get(&self, url: &str) -> Option<Vec<u8>> {
@@ -1517,29 +1547,88 @@ pub async fn get_video_detail_optimized(
     })
 }
 
+fn source_video_cache_key(source_key: &str, api: &str, category: &str, page: u32) -> String {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    api.hash(&mut hasher);
+    format!(
+        "source-videos:v1:{}:{:016x}:{}:{}",
+        source_key,
+        hasher.finish(),
+        category,
+        page
+    )
+}
+
+async fn fetch_source_json(api: &str, query: &str) -> Result<String, String> {
+    let url = source_url(api, query);
+    get_video_client()
+        .get(url)
+        .send()
+        .await
+        .map_err(|error| error.to_string())?
+        .error_for_status()
+        .map_err(|error| error.to_string())?
+        .text()
+        .await
+        .map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 pub async fn get_source_categories(
     source_key: String,
     storage: State<'_, StorageManager>,
     db: State<'_, crate::db::db_client::Db>,
+    cache: State<'_, PageCacheManager>,
 ) -> Result<Vec<SourceCategoryItem>, String> {
     let config = get_config_with_db_sources(&storage, &db)?;
     let source = resolve_enabled_source(&config, &source_key)
         .ok_or_else(|| format!("Source not found or disabled: {}", source_key))?;
+    let cache_key = source_video_cache_key(&source_key, &source.api, "categories", 0);
 
-    let url = source_url(&source.api, "?ac=class");
-    let body = get_video_client()
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .error_for_status()
-        .map_err(|e| e.to_string())?
-        .text()
-        .await
-        .map_err(|e| e.to_string())?;
+    if let Ok(Some(cached)) = cache.get(&cache_key) {
+        if let Ok(categories) = serde_json::from_str(&cached) {
+            return Ok(categories);
+        }
+    }
+    if let Ok(Some(stale)) = cache.get_stale(&cache_key) {
+        if let Ok(categories) = serde_json::from_str(&stale) {
+            if let Some(guard) = cache.try_start_refresh(&cache_key) {
+                let cache = cache.inner().clone();
+                let api = source.api.clone();
+                let key = cache_key.clone();
+                tauri::async_runtime::spawn(async move {
+                    let guard = guard;
+                    match fetch_source_json(&api, "?ac=class").await {
+                        Ok(body) => match parse_source_categories(&body) {
+                            Ok(categories) => match serde_json::to_string(&categories) {
+                                Ok(serialized) => {
+                                    if let Err(error) =
+                                        cache.set_if_refresh_current(&guard, &key, &serialized)
+                                    {
+                                        log::warn!("保存后台分类缓存失败: {error}");
+                                    }
+                                }
+                                Err(error) => log::warn!("序列化后台分类缓存失败: {error}"),
+                            },
+                            Err(error) => log::warn!("解析后台源分类失败: {error}"),
+                        },
+                        Err(error) => log::warn!("后台刷新源分类失败: {error}"),
+                    }
+                });
+            }
+            return Ok(categories);
+        }
+    }
 
-    parse_source_categories(&body)
+    let epoch = cache.refresh_epoch();
+    let body = fetch_source_json(&source.api, "?ac=class").await?;
+    let categories = parse_source_categories(&body)?;
+    if let Ok(serialized) = serde_json::to_string(&categories) {
+        let _ = cache.set_if_epoch(epoch, &cache_key, &serialized);
+    }
+    Ok(categories)
 }
 
 #[tauri::command]
@@ -1549,27 +1638,61 @@ pub async fn get_source_videos_by_type(
     page: Option<u32>,
     storage: State<'_, StorageManager>,
     db: State<'_, crate::db::db_client::Db>,
+    cache: State<'_, PageCacheManager>,
 ) -> Result<Vec<ApiSearchItem>, String> {
     let config = get_config_with_db_sources(&storage, &db)?;
     let source = resolve_enabled_source(&config, &source_key)
         .ok_or_else(|| format!("Source not found or disabled: {}", source_key))?;
     let page = page.unwrap_or(1).max(1);
+    let cache_key = source_video_cache_key(&source_key, &source.api, &type_id, page);
+
+    if let Ok(Some(cached)) = cache.get(&cache_key) {
+        if let Ok(items) = serde_json::from_str(&cached) {
+            return Ok(items);
+        }
+    }
+    if let Ok(Some(stale)) = cache.get_stale(&cache_key) {
+        if let Ok(items) = serde_json::from_str(&stale) {
+            if let Some(guard) = cache.try_start_refresh(&cache_key) {
+                let cache = cache.inner().clone();
+                let api = source.api.clone();
+                let key = cache_key.clone();
+                let category = type_id.clone();
+                tauri::async_runtime::spawn(async move {
+                    let guard = guard;
+                    let encoded_type = urlencoding::encode(category.trim());
+                    let query = format!("?ac=videolist&t={}&pg={}", encoded_type, page);
+                    match fetch_source_json(&api, &query).await {
+                        Ok(body) => match parse_source_videos(&body) {
+                            Ok(items) => match serde_json::to_string(&items) {
+                                Ok(serialized) => {
+                                    if let Err(error) =
+                                        cache.set_if_refresh_current(&guard, &key, &serialized)
+                                    {
+                                        log::warn!("保存后台视频源列表缓存失败: {error}");
+                                    }
+                                }
+                                Err(error) => log::warn!("序列化后台视频源列表失败: {error}"),
+                            },
+                            Err(error) => log::warn!("解析后台视频源列表失败: {error}"),
+                        },
+                        Err(error) => log::warn!("后台刷新视频源列表失败: {error}"),
+                    }
+                });
+            }
+            return Ok(items);
+        }
+    }
+
+    let epoch = cache.refresh_epoch();
     let encoded_type = urlencoding::encode(type_id.trim());
     let query = format!("?ac=videolist&t={}&pg={}", encoded_type, page);
-    let url = source_url(&source.api, &query);
-
-    let body = get_video_client()
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .error_for_status()
-        .map_err(|e| e.to_string())?
-        .text()
-        .await
-        .map_err(|e| e.to_string())?;
-
-    parse_source_videos(&body)
+    let body = fetch_source_json(&source.api, &query).await?;
+    let items = parse_source_videos(&body)?;
+    if let Ok(serialized) = serde_json::to_string(&items) {
+        let _ = cache.set_if_epoch(epoch, &cache_key, &serialized);
+    }
+    Ok(items)
 }
 
 #[tauri::command]
@@ -1769,8 +1892,23 @@ pub async fn fetch_binary(
 
     let method_str = method.unwrap_or_else(|| "GET".to_string());
     let is_get = method_str.to_uppercase() == "GET";
+    let prefetch_cancellation = cache_manager.prefetch_generation.subscribe();
+    let prefetch_generation = *prefetch_cancellation.borrow();
 
     // 1. 尝试从缓存获取
+    if is_get {
+        if let Some(cached_data) = cache_manager.get(&url).await {
+            return Ok(FetchBinaryResponse {
+                status: 200,
+                body: cached_data,
+            });
+        }
+    }
+    let _request_guard = if is_get {
+        Some(cache_manager.lock_request(&url).await)
+    } else {
+        None
+    };
     if is_get {
         if let Some(cached_data) = cache_manager.get(&url).await {
             return Ok(FetchBinaryResponse {
@@ -1816,13 +1954,18 @@ pub async fn fetch_binary(
     if is_get && status == 200 {
         cache_manager.set(url.clone(), body.clone()).await;
 
-        if url.contains(".ts") {
-            let cache_clone = cache_manager.cache.clone();
-            let semaphore_clone = cache_manager.semaphore.clone();
-            let headers_clone = headers_opt.clone();
-
+        if url.contains(".ts") && *prefetch_cancellation.borrow() == prefetch_generation {
+            let manager = cache_manager.inner().clone();
+            let headers = headers_opt.clone();
             tokio::spawn(async move {
-                prefetch_next_segments(url, headers_clone, cache_clone, semaphore_clone).await;
+                prefetch_next_segments(
+                    url,
+                    headers,
+                    manager,
+                    prefetch_generation,
+                    prefetch_cancellation,
+                )
+                .await;
             });
         }
     }
@@ -1892,122 +2035,136 @@ pub async fn fetch_m3u8(
     Ok(result)
 }
 
-// 预测并预取后续分片（优化版：更多并发+更多预取）
+// 预测并预取后续分片；同 URL 的播放请求和预取共用 URL 锁。
 async fn prefetch_next_segments(
     current_url: String,
     headers: Option<HashMap<String, String>>,
-    cache: Cache<String, Vec<u8>>,
-    semaphore: Arc<Semaphore>,
+    manager: VideoCacheManager,
+    generation: u64,
+    cancellation: watch::Receiver<u64>,
 ) {
-    // 简单的数字预测 logic: 查找末尾连续的数字
-    // 如 segment_01.ts -> segment_02.ts
     let re = Regex::new(r"(\d+)(\.ts.*)$").unwrap();
     let Some(caps) = re.captures(&current_url) else {
         return;
     };
-
     let num_str = caps.get(1).unwrap().as_str();
     let suffix = caps.get(2).unwrap().as_str();
     let prefix = &current_url[..caps.get(1).unwrap().start()];
-
     let Ok(current_num) = num_str.parse::<u64>() else {
         return;
     };
-    let padding = num_str.len();
-
-    // 使用全局 Client
+    if *cancellation.borrow() != generation {
+        return;
+    }
     let client = get_video_client();
-
-    // 优化的 HTTP 客户端配置
-    let mut final_headers = HeaderMap::new();
-    if let Some(h) = headers {
-        for (k, v) in h {
-            if let Ok(name) = reqwest::header::HeaderName::from_bytes(k.as_bytes()) {
-                if let Ok(value) = HeaderValue::from_str(&v) {
-                    final_headers.insert(name, value);
-                }
+    let mut request_headers = HeaderMap::new();
+    if let Some(headers) = headers {
+        for (key, value) in headers {
+            if let (Ok(name), Ok(value)) = (
+                reqwest::header::HeaderName::from_bytes(key.as_bytes()),
+                HeaderValue::from_str(&value),
+            ) {
+                request_headers.insert(name, value);
             }
         }
     }
-    if !final_headers.contains_key(USER_AGENT) {
-        final_headers.insert(USER_AGENT, HeaderValue::from_static("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"));
+    if !request_headers.contains_key(USER_AGENT) {
+        request_headers.insert(USER_AGENT, HeaderValue::from_static("Mozilla/5.0"));
     }
-    // 直接加上 Range
-    final_headers.insert(RANGE, HeaderValue::from_static("bytes=0-"));
+    request_headers.insert(RANGE, HeaderValue::from_static("bytes=0-"));
 
-    // 预取接下来的 25 个分片（从15增加到25）
     let mut handles = Vec::new();
-    for i in 1..=25 {
-        let next_num = current_num + i;
-        let next_num_str = format!("{:0width$}", next_num, width = padding);
-        let next_url = format!("{}{}{}", prefix, next_num_str, suffix);
-
-        // 已有缓存，跳过
-        if cache.contains_key(&next_url) {
+    for offset in 1..=5 {
+        if *cancellation.borrow() != generation {
+            break;
+        }
+        let next_url = format!(
+            "{}{:0width$}{}",
+            prefix,
+            current_num + offset,
+            suffix,
+            width = num_str.len()
+        );
+        if manager.cache.contains_key(&next_url) {
             continue;
         }
 
-        // 并发下载（使用信号量控制）
-        let client_clone = client.clone();
-        let request_headers = final_headers.clone();
-        let cache_clone = cache.clone();
-        let next_url_clone = next_url.clone();
-        let semaphore_clone = semaphore.clone();
+        let client = client.clone();
+        let headers = request_headers.clone();
+        let manager = manager.clone();
+        let mut task_cancellation = cancellation.clone();
+        handles.push(tokio::spawn(async move {
+            let _prefetch_permit = tokio::select! {
+                permit = manager.prefetch_semaphore.clone().acquire_owned() => match permit {
+                    Ok(permit) => permit,
+                    Err(_) => return,
+                },
+                _ = task_cancellation.changed() => return,
+            };
+            let _request_guard = tokio::select! {
+                guard = manager.lock_request(&next_url) => guard,
+                _ = task_cancellation.changed() => return,
+            };
+            if manager.cache.get(&next_url).await.is_some()
+                || *task_cancellation.borrow() != generation
+            {
+                return;
+            }
 
-        let handle = tokio::spawn(async move {
-            // 获取信号量许可
-            let _permit = semaphore_clone.acquire().await.ok();
-
-            // 增强的重试逻辑：3次重试
+            let _network_permit = tokio::select! {
+                permit = manager.semaphore.clone().acquire_owned() => match permit {
+                    Ok(permit) => permit,
+                    Err(_) => return,
+                },
+                _ = task_cancellation.changed() => return,
+            };
             let mut retries = 3;
             let mut delay_ms = 200;
-
-            while retries > 0 {
-                let resp = timeout(
-                    Duration::from_secs(15), // 15秒超时
-                    client_clone
-                        .get(&next_url_clone)
-                        .headers(request_headers.clone())
-                        .send(),
-                )
-                .await;
-
-                match resp {
-                    Ok(Ok(r)) if r.status().is_success() => {
-                        if let Ok(data) = r.bytes().await {
-                            // moka 会自动处理 LRU 淘汰和 TTL 过期
-                            cache_clone
-                                .insert(next_url_clone.clone(), data.to_vec())
-                                .await;
-                            log::debug!("✅ 预取成功: {} ({} bytes)", next_url_clone, data.len());
+            while retries > 0 && *task_cancellation.borrow() == generation {
+                let response = tokio::select! {
+                    result = timeout(
+                        Duration::from_secs(15),
+                        client.get(&next_url).headers(headers.clone()).send(),
+                    ) => result,
+                    _ = task_cancellation.changed() => return,
+                };
+                match response {
+                    Ok(Ok(response)) if response.status().is_success() => {
+                        let data = tokio::select! {
+                            result = response.bytes() => match result {
+                                Ok(data) => data,
+                                Err(_) => return,
+                            },
+                            _ = task_cancellation.changed() => return,
+                        };
+                        if *task_cancellation.borrow() == generation {
+                            manager.cache.insert(next_url, data.to_vec()).await;
                         }
                         break;
                     }
-                    Ok(Ok(r)) if r.status().as_u16() == 404 => {
-                        // 404说明后续片段不存在，停止预取
-                        log::debug!("⏹️ 预取停止（404）: {}", next_url_clone);
-                        break;
-                    }
+                    Ok(Ok(response)) if response.status().as_u16() == 404 => break,
                     _ => {
                         retries -= 1;
                         if retries > 0 {
-                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {},
+                                _ = task_cancellation.changed() => return,
+                            }
                             delay_ms = (delay_ms * 2).min(2000);
-                        } else {
-                            log::debug!("❌ 预取失败: {}", next_url_clone);
                         }
                     }
                 }
             }
-        });
-
-        handles.push(handle);
+        }));
     }
-
-    // 等待所有预取任务完成
     for handle in handles {
         let _ = handle.await;
     }
+}
+
+#[tauri::command]
+pub fn cancel_video_prefetch(cache_manager: State<'_, VideoCacheManager>) {
+    cache_manager.cancel_prefetch();
 }
 
 #[tauri::command]
@@ -2904,6 +3061,74 @@ pub fn get_cache_stats(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn video_cache_capacity_is_measured_in_bytes() {
+        let manager = VideoCacheManager::with_capacity(4);
+        manager.cache.insert("a".into(), vec![0; 3]).await;
+        manager.cache.insert("b".into(), vec![0; 3]).await;
+        manager.cache.run_pending_tasks().await;
+
+        assert!(manager.cache.weighted_size() <= 4);
+    }
+
+    #[tokio::test]
+    async fn same_segment_requests_are_serialized() {
+        let manager = VideoCacheManager::new();
+        let first_guard = manager.lock_request("segment").await;
+        let other_guard = manager.lock_request("other").await;
+        let next_manager = manager.clone();
+        let (sender, mut receiver) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _guard = next_manager.lock_request("segment").await;
+            let _ = sender.send(());
+        });
+
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        drop(first_guard);
+        receiver
+            .await
+            .expect("same-key request proceeds after lock release");
+        drop(other_guard);
+        task.await.expect("request task completes");
+    }
+
+    #[tokio::test]
+    async fn prefetch_generation_changes_when_cancelled() {
+        let manager = VideoCacheManager::new();
+        let mut generation = manager.prefetch_generation.subscribe();
+        manager.cancel_prefetch();
+
+        generation
+            .changed()
+            .await
+            .expect("watch channel stays open");
+        assert_eq!(*generation.borrow(), 1);
+    }
+
+    #[test]
+    fn source_video_cache_key_tracks_source_category_page_and_api_identity() {
+        let key = source_video_cache_key("source", "https://example.test/api", "short", 2);
+        assert_ne!(
+            key,
+            source_video_cache_key("other", "https://example.test/api", "short", 2)
+        );
+        assert_ne!(
+            key,
+            source_video_cache_key("source", "https://example.test/api", "drama", 2)
+        );
+        assert_ne!(
+            key,
+            source_video_cache_key("source", "https://example.test/api", "short", 3)
+        );
+        assert_ne!(
+            key,
+            source_video_cache_key("source", "https://other.test/api", "short", 2)
+        );
+    }
     use rusqlite::params;
     use rusqlite::Connection;
 

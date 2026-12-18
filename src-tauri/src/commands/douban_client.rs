@@ -2,7 +2,7 @@ use crate::commands::bangumi::get_bangumi_calendar_data;
 use crate::commands::recommendation::infer_category;
 use crate::commands::video::{parse_source_categories, SourceCategoryItem};
 use crate::db::db_client::Db;
-use crate::db::page_cache::PageCacheManager;
+use crate::db::page_cache::{CacheRefreshGuard, PageCacheManager};
 use crate::storage::StorageManager;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -119,7 +119,7 @@ pub struct DoubanResult {
     pub list: Vec<DoubanItem>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DoubanPageRequest {
     #[serde(rename = "type")]
@@ -1468,8 +1468,6 @@ async fn get_douban_page_data_cached(
 ) -> Result<DoubanPageResponse, String> {
     let page_limit = request.page_limit.unwrap_or(25);
     let page = request.page.unwrap_or(0).max(0);
-    let page_start = page.saturating_mul(page_limit);
-
     let cache_key = if should_cache_douban_request(&request) {
         Some(douban_cache_key(&request, page_limit, page))
     } else {
@@ -1482,8 +1480,41 @@ async fn get_douban_page_data_cached(
                 return Ok(parsed);
             }
         }
+        if let Ok(Some(stale)) = cache.get_stale(key) {
+            if let Ok(parsed) = serde_json::from_str::<DoubanPageResponse>(&stale) {
+                if let Some(guard) = cache.try_start_refresh(key) {
+                    let cache = cache.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let guard = guard;
+                        if let Err(error) =
+                            fetch_douban_page_uncached(request, &cache, Some(&guard)).await
+                        {
+                            log::warn!("后台刷新豆瓣缓存失败: {error}");
+                        }
+                    });
+                }
+                return Ok(parsed);
+            }
+        }
     }
 
+    fetch_douban_page_uncached(request, cache, None).await
+}
+
+async fn fetch_douban_page_uncached(
+    request: DoubanPageRequest,
+    cache: &PageCacheManager,
+    refresh_guard: Option<&CacheRefreshGuard>,
+) -> Result<DoubanPageResponse, String> {
+    let page_limit = request.page_limit.unwrap_or(25);
+    let page = request.page.unwrap_or(0).max(0);
+    let page_start = page.saturating_mul(page_limit);
+    let cache_epoch = cache.refresh_epoch();
+    let cache_key = if should_cache_douban_request(&request) {
+        Some(douban_cache_key(&request, page_limit, page))
+    } else {
+        None
+    };
     let mode = resolve_douban_page_mode(&request);
     let mut attempts = 0;
     let max_attempts = if should_prefer_list_api_for_recommends(&request) {
@@ -1575,8 +1606,17 @@ async fn get_douban_page_data_cached(
     let response = DoubanPageResponse { list, has_more };
 
     if let Some(key) = cache_key {
-        if let Ok(serialized) = serde_json::to_string(&response) {
-            let _ = cache.set(&key, &serialized);
+        match serde_json::to_string(&response) {
+            Ok(serialized) => {
+                let result = match refresh_guard {
+                    Some(guard) => cache.set_if_refresh_current(guard, &key, &serialized),
+                    None => cache.set_if_epoch(cache_epoch, &key, &serialized),
+                };
+                if let Err(error) = result {
+                    log::warn!("保存豆瓣页面缓存失败: {error}");
+                }
+            }
+            Err(error) => log::warn!("序列化豆瓣页面缓存失败: {error}"),
         }
     }
 
