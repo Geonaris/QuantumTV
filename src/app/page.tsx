@@ -7,6 +7,7 @@ import { ChevronRight, Sparkles, X } from 'lucide-react';
 import Link from 'next/link';
 import { Suspense, useEffect, useState } from 'react';
 
+import { loadHomeSection } from '@/lib/home-loader';
 import {
   BangumiItem,
   DoubanItem,
@@ -55,6 +56,8 @@ function HomeClient() {
   );
   const [shortDramas, setShortDramas] = useState<ShortDramaItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [isBangumiLoading, setIsBangumiLoading] = useState(true);
+  const [hasBangumiError, setHasBangumiError] = useState(false);
   const { announcement } = useSite();
 
   const [showAnnouncement, setShowAnnouncement] = useState(false);
@@ -81,56 +84,93 @@ function HomeClient() {
   useScrollRestoration({ ready: !loading });
 
   useEffect(() => {
-    const loadHomeBootstrap = async () => {
-      try {
-        setLoading(true);
-        const data = await invoke<HomeBootstrapResponse>('get_home_bootstrap', {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const syncTimers: ReturnType<typeof setTimeout>[] = [];
+    const scheduleSync = (
+      items: Parameters<typeof batchSyncToContentPool>[0],
+    ) => {
+      // 自动同步内容到内容池（后台异步执行）
+      syncTimers.push(
+        setTimeout(() => {
+          if (!signal.aborted) void batchSyncToContentPool(items);
+        }, 1000),
+      );
+    };
+    setLoading(true);
+    setIsBangumiLoading(true);
+    setHasBangumiError(false);
+
+    void loadHomeSection(
+      () =>
+        invoke<HomeBootstrapResponse>('get_home_bootstrap', {
           weekday: null,
           announcement: announcement || null,
-        });
-        const homeData: HomePageData = data.homeData;
-        setHotMovies(homeData.hotMovies);
-        setHotTvShows(homeData.hotTvShows);
-        setHotVarietyShows(homeData.hotVarietyShows);
-        setTodayBangumi(homeData.todayBangumi);
-        setShowAnnouncement(data.shouldShowAnnouncement);
-        void invoke<ShortDramaItem[]>('get_short_drama_recommendations', { limit: 10 })
-          .then(setShortDramas)
-          .catch((error) => console.error('加载短剧推荐失败:', error));
-
-        // 自动同步内容到内容池（后台异步执行）
-        setTimeout(() => {
-          const allItems = [
+        }),
+      {
+        onData: (data) => {
+          const homeData: HomePageData = data.homeData;
+          setHotMovies(homeData.hotMovies);
+          setHotTvShows(homeData.hotTvShows);
+          setHotVarietyShows(homeData.hotVarietyShows);
+          setShowAnnouncement(data.shouldShowAnnouncement);
+          scheduleSync([
             ...homeData.hotMovies.map(extractFromDoubanItem),
             ...homeData.hotTvShows.map(extractFromDoubanItem),
             ...homeData.hotVarietyShows.map(extractFromDoubanItem),
-            ...homeData.todayBangumi.map(extractFromBangumiItem),
-          ];
-          batchSyncToContentPool(allItems);
-        }, 1000);
+          ]);
+        },
+        onError: (error) => {
+          console.error('加载首页数据失败:', error);
+          if (announcement) setShowAnnouncement(true);
+        },
+        onSettled: () => setLoading(false),
+      },
+      signal,
+    );
 
-        // 加载推荐内容
-        try {
-          const items = await invoke<RecommendationItem[]>(
-            'get_recommendations',
-          );
-          console.log('收到推荐:', items.length, '个');
-          console.log('推荐列表:', items);
-          setRecommendations(items); // 显示所有推荐（后端已限制为6个）
-        } catch (error) {
-          console.error('加载推荐失败:', error);
-        }
-      } catch (error) {
-        console.error('获取推荐数据失败:', error);
-        if (announcement) {
-          setShowAnnouncement(true);
-        }
-      } finally {
-        setLoading(false);
-      }
+    void loadHomeSection(
+      () => invoke<BangumiItem[]>('get_home_bangumi', { weekday: null }),
+      {
+        onData: (items) => {
+          setTodayBangumi(items);
+          scheduleSync(items.map(extractFromBangumiItem));
+        },
+        onError: (error) => {
+          console.error('加载新番放送失败:', error);
+          setHasBangumiError(true);
+        },
+        onSettled: () => setIsBangumiLoading(false),
+      },
+      signal,
+    );
+
+    // 加载推荐内容，不等待它来解除其他栏目的骨架屏。
+    void loadHomeSection(
+      () => invoke<RecommendationItem[]>('get_recommendations'),
+      {
+        onData: setRecommendations, // 显示所有推荐（后端已限制为6个）
+        onError: (error) => console.error('加载推荐失败:', error),
+      },
+      signal,
+    );
+    void loadHomeSection(
+      () =>
+        invoke<ShortDramaItem[]>('get_short_drama_recommendations', {
+          limit: 10,
+        }),
+      {
+        onData: setShortDramas,
+        onError: (error) => console.error('加载短剧推荐失败:', error),
+      },
+      signal,
+    );
+
+    return () => {
+      controller.abort();
+      syncTimers.forEach(clearTimeout);
     };
-
-    loadHomeBootstrap();
+    // batchSyncToContentPool 仅使用稳定的 syncedItems ref，不随其每次渲染的新函数身份重新加载首页。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [announcement]);
 
@@ -366,7 +406,10 @@ function HomeClient() {
                   </div>
                   <ScrollableRow>
                     {shortDramas.slice(0, 10).map((item) => (
-                      <div key={item.id} className={getRailItemClass('default')}>
+                      <div
+                        key={item.id}
+                        className={getRailItemClass('default')}
+                      >
                         <VideoCard
                           title={item.title}
                           poster={item.cover}
@@ -394,7 +437,7 @@ function HomeClient() {
                   </Link>
                 </div>
                 <ScrollableRow>
-                  {loading
+                  {isBangumiLoading
                     ? Array.from({ length: 8 }).map((_, index) => (
                         <SkeletonCard key={index} />
                       ))
@@ -422,6 +465,16 @@ function HomeClient() {
                         </div>
                       ))}
                 </ScrollableRow>
+                {!isBangumiLoading && todayBangumi.length === 0 && (
+                  <p
+                    role='status'
+                    className='text-sm text-gray-500 dark:text-gray-400'
+                  >
+                    {hasBangumiError
+                      ? '番剧暂不可用，请稍后重试'
+                      : '今日暂无新番'}
+                  </p>
+                )}
               </section>
 
               {/* 热门综艺 */}

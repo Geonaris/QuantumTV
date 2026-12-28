@@ -1,4 +1,4 @@
-/* eslint-disable no-console,@typescript-eslint/no-explicit-any, @typescript-eslint/no-non-null-assertion */
+/* eslint-disable no-console,@typescript-eslint/no-explicit-any */
 
 'use client';
 
@@ -18,6 +18,7 @@ import { useRouter } from 'next/navigation';
 import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 
+import { getProxyThanksInfo } from '@/lib/proxy-thanks';
 import { UpdateStatus } from '@/lib/types';
 import { CacheStats, usePageCache } from '@/hooks/usePageCache';
 
@@ -117,7 +118,6 @@ export const UserMenu: React.FC = () => {
   // 豆瓣数据源选项
   const doubanDataSourceOptions = [
     { value: 'direct', label: '直连（服务器直接请求豆瓣）' },
-    { value: 'cors-proxy-zwei', label: 'Cors Proxy By Zwei' },
     {
       value: 'cmliussss-cdn-tencent',
       label: '豆瓣 CDN By CMLiussss（腾讯云）',
@@ -398,23 +398,8 @@ export const UserMenu: React.FC = () => {
   };
 
   // 获取感谢信息
-  const getThanksInfo = (dataSource: string) => {
-    switch (dataSource) {
-      case 'cors-proxy-zwei':
-        return {
-          text: 'Thanks to @Zwei',
-          url: 'https://github.com/bestzwei',
-        };
-      case 'cmliussss-cdn-tencent':
-      case 'cmliussss-cdn-ali':
-        return {
-          text: 'Thanks to @CMLiussss',
-          url: 'https://github.com/cmliu',
-        };
-      default:
-        return null;
-    }
-  };
+  const dataProxyThanks = getProxyThanksInfo('cors-proxy-zwei');
+  const imageProxyThanks = getProxyThanksInfo("cmliussss-cdn-ali");
 
   const handleResetSettings = async () => {
     const defaultDoubanProxyType =
@@ -599,11 +584,9 @@ export const UserMenu: React.FC = () => {
                   onClick={() => setIsDoubanDropdownOpen(!isDoubanDropdownOpen)}
                   className='w-full px-3 py-2.5 pr-10 border border-gray-300 dark:border-gray-600 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-green-500 transition-all duration-200 bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 shadow-sm hover:border-gray-400 dark:hover:border-gray-500 text-left'
                 >
-                  {
-                    doubanDataSourceOptions.find(
-                      (option) => option.value === doubanDataSource,
-                    )?.label
-                  }
+                  {doubanDataSourceOptions.find(
+                    (option) => option.value === doubanDataSource,
+                  )?.label || '已保存的代理'}
                 </button>
 
                 {/* 下拉箭头 */}
@@ -729,25 +712,29 @@ export const UserMenu: React.FC = () => {
               </div>
 
               {/* 感谢信息 */}
-              {getThanksInfo(doubanImageProxyType) && (
-                <div className='mt-3'>
+              <div className='mt-3 flex flex-col items-center justify-center gap-3'>
+                {dataProxyThanks && (
+                  <a
+                    href={dataProxyThanks.url}
+                    target='_blank'
+                    rel='noopener noreferrer'
+                    className='flex items-center justify-center gap-1.5 text-xs text-gray-500 dark:text-gray-400'
+                  >
+                    <span className='font-medium'>{dataProxyThanks.text}</span>
+                    <ExternalLink className='w-3.5 opacity-70' />
+                  </a>
+                )}
+                {imageProxyThanks && (
                   <button
                     type='button'
-                    onClick={() =>
-                      window.open(
-                        getThanksInfo(doubanImageProxyType)!.url,
-                        '_blank',
-                      )
-                    }
-                    className='flex items-center justify-center gap-1.5 w-full px-3 text-xs text-gray-500 dark:text-gray-400 cursor-pointer'
+                    onClick={() => window.open(imageProxyThanks.url, '_blank')}
+                    className='flex items-center justify-center gap-1.5 text-xs text-gray-500 dark:text-gray-400 cursor-pointer'
                   >
-                    <span className='font-medium'>
-                      {getThanksInfo(doubanImageProxyType)!.text}
-                    </span>
+                    <span className='font-medium'>{imageProxyThanks.text}</span>
                     <ExternalLink className='w-3.5 opacity-70' />
                   </button>
-                </div>
-              )}
+                )}
+              </div>
             </div>
 
             {/* 豆瓣图片代理地址设置 - 仅在选择自定义代理时显示 */}
@@ -791,9 +778,7 @@ export const UserMenu: React.FC = () => {
                 <button
                   type='button'
                   onClick={() =>
-                    setIsBangumiProxyDropdownOpen(
-                      !isBangumiProxyDropdownOpen,
-                    )
+                    setIsBangumiProxyDropdownOpen(!isBangumiProxyDropdownOpen)
                   }
                   className='w-full px-3 py-2.5 pr-10 border border-gray-300 dark:border-gray-600 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-green-500 transition-all duration-200 bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 shadow-sm hover:border-gray-400 dark:hover:border-gray-500 text-left'
                 >

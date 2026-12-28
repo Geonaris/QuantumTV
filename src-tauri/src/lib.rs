@@ -101,7 +101,11 @@ pub fn run() {
 
                 app.global_shortcut().register(boss_key_shortcut)?;
             }
-            app.manage(StorageManager::new(app.handle()));
+            let storage = StorageManager::new(app.handle());
+            // 启动时恢复已保存的番剧代理，避免首次周历请求误用默认端点和缓存键。
+            let data = storage.get_data().map_err(std::io::Error::other)?;
+            commands::bangumi::initialize_bangumi_proxy(&data.config);
+            app.manage(storage);
             app.manage(commands::video::VideoCacheManager::new());
             app.manage(commands::video::SearchCacheManager::new());
             app.manage(commands::search::SearchResultCache::new());
@@ -271,6 +275,7 @@ pub fn run() {
             commands::douban_client::get_douban_defaults,
             commands::home::get_home_data,
             commands::home::get_home_bootstrap,
+            commands::home::get_home_bangumi,
             commands::home::get_short_drama_recommendations,
             commands::home::get_favorite_cards,
             commands::home::get_continue_watching,

@@ -18,8 +18,6 @@ pub struct PageCacheManager {
 
 pub struct CacheRefreshGuard {
     refreshing: Arc<Mutex<HashSet<String>>>,
-    refresh_epoch: Arc<AtomicU64>,
-    mutation_lock: Arc<Mutex<()>>,
     epoch: u64,
     key: String,
 }
@@ -109,8 +107,6 @@ impl PageCacheManager {
         }
         Some(CacheRefreshGuard {
             refreshing: Arc::clone(&self.refreshing),
-            refresh_epoch: Arc::clone(&self.refresh_epoch),
-            mutation_lock: Arc::clone(&self.mutation_lock),
             epoch,
             key: page_key.to_string(),
         })

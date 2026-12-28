@@ -1,4 +1,4 @@
-use crate::commands::bangumi::get_bangumi_calendar_data;
+use crate::commands::bangumi::get_bangumi_calendar_cached;
 use crate::commands::recommendation::infer_category;
 use crate::commands::video::{parse_source_categories, SourceCategoryItem};
 use crate::db::db_client::Db;
@@ -1287,7 +1287,7 @@ fn should_cache_douban_request(request: &DoubanPageRequest) -> bool {
     }
 
     if request.request_type == "anime" {
-        // 每日放送来自 Bangumi 日历，实时性更强，不缓存；
+        // 每日放送复用底层 7 天周历缓存，不重复缓存派生列表，避免代理切换后命中旧数据；
         // 番剧/剧场版走豆瓣接口，开启缓存提升重复进入速度。
         return !is_anime_daily_selection(&request.primary_selection);
     }
@@ -1541,7 +1541,7 @@ async fn fetch_douban_page_uncached(
                     Ok(Vec::new())
                 } else {
                     let weekday = resolve_selected_weekday(request.selected_weekday.as_deref());
-                    let data = get_bangumi_calendar_data().await?;
+                    let data = get_bangumi_calendar_cached(cache).await?;
                     build_bangumi_daily_list(data, &weekday)
                 }
             }

@@ -1,4 +1,4 @@
-use crate::commands::bangumi::{get_bangumi_calendar_data, BangumiCalendarData, Items};
+use crate::commands::bangumi::{get_bangumi_calendar_cached, BangumiCalendarData, Items};
 use crate::commands::config::get_user_preferences;
 use crate::commands::douban_client::{
     get_douban_categories, DoubanCategoriesParams, DoubanItem, DoubanResult, Kind,
@@ -242,19 +242,19 @@ fn home_cache_key(weekday: &str) -> String {
     format!("home:{}", weekday)
 }
 
-async fn fetch_home_data_for_weekday(weekday: &str) -> Result<HomePageData, String> {
+async fn fetch_home_data() -> Result<HomePageData, String> {
     let movie_params = DoubanCategoriesParams::new(Kind::Movie, "热门", "全部", None, None);
     let tv_params = DoubanCategoriesParams::new(Kind::Tv, "tv", "tv", None, None);
     let show_params = DoubanCategoriesParams::new(Kind::Tv, "show", "show", None, None);
 
-    let (movie_res, tv_res, show_res, bangumi) = tokio::try_join!(
+    let (movie_res, tv_res, show_res) = tokio::try_join!(
         get_douban_categories(movie_params),
         get_douban_categories(tv_params),
         get_douban_categories(show_params),
-        get_bangumi_calendar_data(),
     )?;
 
-    let today_bangumi = select_bangumi_for_weekday(&bangumi, weekday);
+    // 番剧通过独立命令加载，不能阻塞核心首页数据；保留原响应字段兼容旧调用方。
+    let today_bangumi = Vec::new();
 
     Ok(HomePageData {
         hot_movies: extract_list_or_empty(movie_res),
@@ -417,20 +417,8 @@ async fn get_home_data_cached(
     let cache_key = home_cache_key(&resolved_weekday);
 
     if let Ok(Some(cached)) = cache.get(&cache_key) {
-        if let Ok(mut parsed) = serde_json::from_str::<HomePageData>(&cached) {
-            // 缓存命中：若 bangumi 为空（通常是上次拉取时 bgm.tv API 临时失败导致），
-            // 单独再尝试一次，避免空数据被锁在缓存里 24 小时
-            if parsed.today_bangumi.is_empty() {
-                if let Ok(bangumi) = get_bangumi_calendar_data().await {
-                    let fresh = select_bangumi_for_weekday(&bangumi, &resolved_weekday);
-                    if !fresh.is_empty() {
-                        parsed.today_bangumi = fresh;
-                        if let Ok(serialized) = serde_json::to_string(&parsed) {
-                            let _ = cache.set(&cache_key, &serialized);
-                        }
-                    }
-                }
-            }
+        if let Ok(parsed) = serde_json::from_str::<HomePageData>(&cached) {
+            // 缓存命中立即返回；番剧为空时由独立周历请求处理，不同步补请求。
             return Ok(parsed);
         }
     }
@@ -440,10 +428,9 @@ async fn get_home_data_cached(
             if let Some(guard) = cache.try_start_refresh(&cache_key) {
                 let cache = cache.clone();
                 let key = cache_key.clone();
-                let weekday = resolved_weekday.clone();
                 tauri::async_runtime::spawn(async move {
                     let guard = guard;
-                    match fetch_home_data_for_weekday(&weekday).await {
+                    match fetch_home_data().await {
                         Ok(data) => match serde_json::to_string(&data) {
                             Ok(serialized) => {
                                 if let Err(error) =
@@ -463,7 +450,7 @@ async fn get_home_data_cached(
     }
 
     let epoch = cache.refresh_epoch();
-    let data = fetch_home_data_for_weekday(&resolved_weekday).await?;
+    let data = fetch_home_data().await?;
     if let Ok(serialized) = serde_json::to_string(&data) {
         let _ = cache.set_if_epoch(epoch, &cache_key, &serialized);
     }
@@ -477,6 +464,16 @@ pub async fn get_home_data(
     cache: State<'_, PageCacheManager>,
 ) -> Result<HomePageData, String> {
     get_home_data_cached(weekday, &cache).await
+}
+
+#[tauri::command]
+pub async fn get_home_bangumi(
+    weekday: Option<String>,
+    cache: State<'_, PageCacheManager>,
+) -> Result<Vec<Items>, String> {
+    let weekday = resolve_weekday_input(weekday.as_deref(), current_weekday_en());
+    let calendar = get_bangumi_calendar_cached(&cache).await?;
+    Ok(select_bangumi_for_weekday(&calendar, &weekday))
 }
 
 #[tauri::command]
@@ -810,9 +807,13 @@ mod tests {
         let payload = serde_json::to_string(&cached).expect("serialize cached data");
         cache.set(&key, &payload).expect("seed cache");
 
-        let data = get_home_data_cached(Some("Mon".to_string()), &cache)
-            .await
-            .expect("get home data");
+        let data = tokio::time::timeout(
+            std::time::Duration::from_millis(25),
+            get_home_data_cached(Some("Mon".to_string()), &cache),
+        )
+        .await
+        .expect("empty cached Bangumi must not delay core home data")
+        .expect("get home data");
 
         assert_eq!(data.hot_movies.len(), 1);
         assert_eq!(data.hot_movies[0].title, "cached");
